@@ -995,9 +995,17 @@ CK_RV C_GetTokenInfo(CK_SLOT_ID slot_id, CK_TOKEN_INFO_PTR token_info)
 
 		UNLOCK_MUTEX(slot_list[slot_id]->entry_mutex);
 
-		token_info->flags |= CKF_LOGIN_REQUIRED;
+		// ssh-agent seems to require a PIN entry in order to add a smartcard,
+		// but we would rather just let the system handle authentication as
+		// necessary. There doesn't seem to be a way to entirely avoid
+		// ssh-agent requesting a PIN, but it can be made transparent by
+		// setting SSH_ASKPASS=$(which true) and SSH_ASKPASS_REQUIRE=force.
+		// This effectively bypasses the user interaction and automatically
+		// passes an empty PIN to ssh-agent, which allows it as long as
+		// CKF_LOGIN_REQUIRED is not set.
+		// token_info->flags |= CKF_LOGIN_REQUIRED;
 
-		/* 
+		/*
 		 * If we were set to to NOT ask for a PIN in C_Login (see
 		 * the function C_Initialize for more info) then set the flag
 		 * CKF_PROTECTED_AUTHENTICATION_PATH.
@@ -1087,8 +1095,9 @@ CK_RV C_GetMechanismList(CK_SLOT_ID slot_id, CK_MECHANISM_TYPE_PTR mechlist,
 
 	*mechnum = keychain_mechmap_size;
 
-	for (i = 0; i < keychain_mechmap_size; i++)
+	for (i = 0; i < keychain_mechmap_size; i++) {
 		mechlist[i] = keychain_mechmap[i].cki_mech;
+	}
 
 	RET(C_GetMechanismList, CKR_OK);
 }
@@ -2356,7 +2365,7 @@ CK_RV C_SignUpdate(CK_SESSION_HANDLE session, CK_BYTE_PTR indata,
 			os_log_debug(logsys, "Unable to initialize digest "
 				     "function for %{public}s",
 				     getCKMName(se->hash_alg));
-			rv = CKR_GENERAL_ERROR;		
+			rv = CKR_GENERAL_ERROR;
 			se->state = NO_PENDING;
 			goto out;
 		}
@@ -2547,7 +2556,7 @@ CK_RV C_VerifyInit(CK_SESSION_HANDLE session, CK_MECHANISM_PTR mech,
 		rv = CKR_ARGUMENTS_BAD;
 		goto out;
 	}
-		
+
 	if (! se->obj_list[key].id->pubcanverify) {
 		rv = CKR_KEY_FUNCTION_NOT_PERMITTED;
 		goto out;
@@ -2696,7 +2705,7 @@ CK_RV C_VerifyUpdate(CK_SESSION_HANDLE session, CK_BYTE_PTR indata,
 			os_log_debug(logsys, "Unable to initialize digest "
 				     "function for %{public}s",
 				     getCKMName(se->hash_alg));
-			rv = CKR_GENERAL_ERROR;		
+			rv = CKR_GENERAL_ERROR;
 			se->state = NO_PENDING;
 			goto out;
 		}
@@ -2801,7 +2810,7 @@ NOTSUPPORTED(C_WaitForSlotEvent, (CK_SESSION_HANDLE session, CK_SLOT_ID_PTR slot
  * The new way is we get called at token insertion time as part of the
  * TKTokenWatcher callback with a specific token identifier.  We try to
  * add all of the token identities at that time.
- */ 
+ */
 
 void
 add_token_id(CFStringRef tokenid)
@@ -3152,7 +3161,7 @@ add_identity(struct slot_entry *entry, CFDictionaryRef dict)
 		id->label = strdup("Hardware token");
 		os_log_debug(logsys, "No label, using default");
 	}
-	
+
 	if (! CFDictionaryGetValueIfPresent(dict, kSecAttrKeyType,
 					    (const void **) &keytype)) {
 		os_log_debug(logsys, "Key type not found");
@@ -3180,11 +3189,74 @@ add_identity(struct slot_entry *entry, CFDictionaryRef dict)
 	if (ret)
 		LOG_SEC_ERR("CopyCertificate failed: %{public}@", ret);
 
+	// If certificate is unavailable, try to copy capabilities
+	// from the private key.
 	if (! ret) {
 		ret = SecIdentityCopyPrivateKey(id->ident, &id->privkey);
 		if (ret)
 			LOG_SEC_ERR("CopyPrivateKey failed: %{public}@", ret);
 		else {
+			CFDictionaryRef privdict = SecKeyCopyAttributes(id->privkey);
+
+			if (privdict) {
+				CFTypeRef val;
+
+				if (CFDictionaryGetValueIfPresent(privdict,
+								  kSecAttrCanSign,
+								  &val)) {
+					if (CFGetTypeID(val) == CFBooleanGetTypeID()) {
+						id->privcansign = CFBooleanGetValue(val);
+					} else if (CFGetTypeID(val) == CFNumberGetTypeID()) {
+						int n = 0;
+
+						if (CFNumberGetValue(val, kCFNumberIntType, &n))
+							id->privcansign = (n != 0);
+						else
+							id->privcansign = true;
+					} else {
+						id->privcansign = true;
+					}
+
+					os_log_debug(logsys, "Can-Sign (privkey) is set to %{bool}d",
+						     id->privcansign);
+				} else {
+					id->privcansign = true;
+					os_log_debug(logsys,
+						     "Can-Sign (privkey) not present, defaulting to TRUE");
+				}
+
+				if (CFDictionaryGetValueIfPresent(privdict,
+								  kSecAttrCanDecrypt,
+								  &val)) {
+					if (CFGetTypeID(val) == CFBooleanGetTypeID()) {
+						id->privcandecrypt = CFBooleanGetValue(val);
+					} else if (CFGetTypeID(val) == CFNumberGetTypeID()) {
+						int n = 0;
+
+						if (CFNumberGetValue(val, kCFNumberIntType, &n))
+							id->privcandecrypt = (n != 0);
+						else
+							id->privcandecrypt = true;
+					} else {
+						id->privcandecrypt = true;
+					}
+
+					os_log_debug(logsys, "Can-Decrypt (privkey) is set to %{bool}d",
+						     id->privcandecrypt);
+				} else {
+					id->privcandecrypt = true;
+					os_log_debug(logsys,
+						     "Can-Decrypt (privkey) not present, defaulting to TRUE");
+				}
+
+				CFRelease(privdict);
+			} else {
+				id->privcansign = true;
+				id->privcandecrypt = true;
+				os_log_debug(logsys,
+					     "Privkey attributes missing, defaulting Can-Sign/Decrypt to TRUE");
+			}
+
 			if (! (id->secaccess = getaccesscontrol(dict))) {
 				ret = -1;
 				goto out;
@@ -3192,10 +3264,12 @@ add_identity(struct slot_entry *entry, CFDictionaryRef dict)
 		}
 	}
 
-	if ( !ret) {
-		ret = SecCertificateCopyPublicKey(id->cert, &id->pubkey);
-		if (ret)
-			LOG_SEC_ERR("CopyPublicKey failed: %{public}@", ret);
+	if (! ret) {
+		id->pubkey = SecCertificateCopyKey(id->cert);
+		if (! id->pubkey) {
+			os_log_debug(logsys, "CopyPublicKey failed");
+			ret = -1;
+		}
 	}
 
 	/*
@@ -3363,7 +3437,7 @@ scan_certificates(void)
 	 *	kSecReturnAttributes that means the certificate
 	 *	reference ends up in the attribute dictionary.
 	 * kSecReturnAttributes = kCFBooleanTrue
-	 *	This means we return all of the attributes for each 
+	 *	This means we return all of the attributes for each
 	 *	certificate.
 	 */
 
@@ -3440,7 +3514,7 @@ scan_certificates(void)
 	count = cflistcount(result);
 
 	os_log_debug(logsys, "Searching %u certificates", count);
-	
+
 	/*
 	 * Before we do anything else, add all of the certificates
 	 * entries to our set.
@@ -4366,6 +4440,7 @@ build_id_objects(struct slot_entry *entry)
 		SecCertificateRef cert = entry->id_list[i]->cert;
 		CFDataRef subject = NULL, issuer = NULL, serial = NULL;
 		CFDataRef keydata = NULL, modulus = NULL, exponent = NULL;
+		CFDataRef ecPoint = NULL, ecParams = NULL;
 		CFErrorRef error;
 		unsigned char *objid = NULL;
 		unsigned int objidlen;
@@ -4449,38 +4524,61 @@ build_id_objects(struct slot_entry *entry)
 			      entry->id_list[i]->label,
 			      strlen(entry->id_list[i]->label));
 
-		/*
-		 * It turns out some implementations want CKA_MODULUS_BITS,
-		 * and the modulus and public exponent.  For RSA keys the
-		 * modulus size is equal to the block size, and we can get
-		 * modulus and public exponent from the "external
-		 * representation" of the public key.  Note that the block
-		 * size is returned in bytes, and we need bits.
-		 */
-
-		t = SecKeyGetBlockSize(entry->id_list[i]->pubkey) * 8;
-		ADD_ATTR(entry->obj_list, entry->obj_count,
-			 CKA_MODULUS_BITS, t);
-
+		/* Add key-type-specific attributes */
 		keydata = SecKeyCopyExternalRepresentation(entry->id_list[i]->pubkey,
 							   &error);
 
-		if (keydata) {
-			if (get_pubkey_info(keydata, &modulus, &exponent)) {
-				ADD_ATTR_SIZE(entry->obj_list,
-					      entry->obj_count, CKA_MODULUS,
-					      CFDataGetBytePtr(modulus),
-					      CFDataGetLength(modulus));
-				ADD_ATTR_SIZE(entry->obj_list,
-					      entry->obj_count,
-					      CKA_PUBLIC_EXPONENT,
-					      CFDataGetBytePtr(exponent),
-					      CFDataGetLength(exponent));
+		if (entry->id_list[i]->keytype == CKK_RSA) {
+			/*
+			 * RSA public key attributes:
+			 * - CKA_MODULUS_BITS
+			 * - CKA_MODULUS
+			 * - CKA_PUBLIC_EXPONENT
+			 */
+			t = SecKeyGetBlockSize(entry->id_list[i]->pubkey) * 8;
+			ADD_ATTR(entry->obj_list, entry->obj_count,
+				 CKA_MODULUS_BITS, t);
+
+			if (keydata) {
+				if (get_rsakey_info(keydata, &modulus, &exponent)) {
+					ADD_ATTR_SIZE(entry->obj_list,
+						      entry->obj_count, CKA_MODULUS,
+						      CFDataGetBytePtr(modulus),
+						      CFDataGetLength(modulus));
+					ADD_ATTR_SIZE(entry->obj_list,
+						      entry->obj_count,
+						      CKA_PUBLIC_EXPONENT,
+						      CFDataGetBytePtr(exponent),
+						      CFDataGetLength(exponent));
+				}
+			} else {
+				os_log_debug(logsys, "SecKeyCopyExternalRepresentation "
+					     "failed: %{public}@", error);
+				CFRelease(error);
 			}
-		} else {
-			os_log_debug(logsys, "SecKeyCopyExternalRepresentation "
-				     "failed: %{public}@", error);
-			CFRelease(error);
+
+		} else if (entry->id_list[i]->keytype == CKK_EC) {
+			/*
+			 * EC public key attributes:
+			 * - CKA_EC_POINT
+			 * - CKA_EC_PARAMS
+			 */
+			if (keydata) {
+				if (get_eckey_info(keydata, &ecPoint, &ecParams)) {
+					ADD_ATTR_SIZE(entry->obj_list, entry->obj_count,
+						      CKA_EC_POINT,
+						      CFDataGetBytePtr(ecPoint),
+						      CFDataGetLength(ecPoint));
+					ADD_ATTR_SIZE(entry->obj_list, entry->obj_count,
+						      CKA_EC_PARAMS,
+						      CFDataGetBytePtr(ecParams),
+						      CFDataGetLength(ecParams));
+				}
+			} else {
+				os_log_debug(logsys, "SecKeyCopyExternalRepresentation "
+					     "failed: %{public}@", error);
+				CFRelease(error);
+			}
 		}
 
 		b = CK_FALSE;
@@ -4515,21 +4613,27 @@ build_id_objects(struct slot_entry *entry)
 		free(label);
 
 		/*
-		 * I guess some applications want the modulus and public
-		 * exponent as attributes in the private key object.
-		 * Use this information we extracted previously.
+		 * Add key-type-specific attributes to private key
 		 */
-
-		if (keydata) {
+		if (entry->id_list[i]->keytype == CKK_RSA) {
+			/* Add RSA modulus and exponent to private key */
 			if (modulus)
 				ADD_ATTR_SIZE(entry->obj_list, entry->obj_count,
-						CKA_MODULUS, CFDataGetBytePtr(modulus),
-						CFDataGetLength(modulus));
+					      CKA_MODULUS, CFDataGetBytePtr(modulus),
+					      CFDataGetLength(modulus));
 			if (exponent)
 				ADD_ATTR_SIZE(entry->obj_list, entry->obj_count,
-						CKA_PUBLIC_EXPONENT,
-						CFDataGetBytePtr(exponent),
-						CFDataGetLength(exponent));
+					      CKA_PUBLIC_EXPONENT,
+					      CFDataGetBytePtr(exponent),
+					      CFDataGetLength(exponent));
+
+		} else if (entry->id_list[i]->keytype == CKK_EC) {
+			/* Add EC parameters to private key */
+			if (ecParams)
+				ADD_ATTR_SIZE(entry->obj_list, entry->obj_count,
+					      CKA_EC_PARAMS,
+					      CFDataGetBytePtr(ecParams),
+					      CFDataGetLength(ecParams));
 		}
 
 		b = CK_TRUE;
@@ -4564,8 +4668,12 @@ build_id_objects(struct slot_entry *entry)
 			CFRelease(modulus);
 		if (exponent)
 			CFRelease(exponent);
+		if (ecPoint)
+			CFRelease(ecPoint);
+		if (ecParams)
+			CFRelease(ecParams);
 	}
-}
+ }
 
 /*
  * Build up a list of certificate objects
@@ -5180,7 +5288,7 @@ mech_param_validate(CK_MECHANISM_PTR mptr, const struct mechanism_map *mechmap,
 		 * parameters
 		 */
 
-		if (mptr->pParameter == NULL || 
+		if (mptr->pParameter == NULL ||
 		    mptr->ulParameterLen != sizeof(*pss)) {
 			os_log_debug(logsys, "Error: PSS parameter invalid "
 				     "(pParameter = %p, len = %d)",
@@ -5238,7 +5346,7 @@ found:
 
 	return true;
 }
-	
+
 
 /*
  * Add to a dictionary (and create the dictionary if needed)

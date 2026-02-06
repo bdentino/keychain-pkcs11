@@ -3,150 +3,126 @@
  */
 
 #include <CoreFoundation/CoreFoundation.h>
+#include <stdlib.h>
+#include <string.h>
 #include <Security/Security.h>
+#include <limits.h>
 #include <Security/SecCertificate.h>
 #include <Security/SecCertificateOIDs.h>
-#include <Security/SecAsn1Coder.h>
-#include <Security/SecAsn1Templates.h>
 #include <Security/SecDigestTransform.h>
 
 #include "certutil.h"
+#include "debug.h"
 #include "keychain_pkcs11.h"
 #include "config.h"
 
 /*
- * These are the arrays we need to feed into the Security framework
- * DER decoder so we can extract out the information we need.
- *
- * It turns out that we can't use the Security framework functions like
- * SecCertificateCopyNormalizedSubjectSequence(), because THOSE return
- * "normalized" DER sequence (hence the name) which are really designed
- * for searching using SecItemCopyMatching; specifically, the ASCII
- * characters in those DER sequences have been converted to upper case.
- * And as it turns out, that messes up some applications (Firefox) because
- * they look up the certificate public and private key objects based on
- * the subject from the certificate, AND since the normalized subject
- * doesn't match the ACTUAL subject, the certificate will never be selected
- * as valid client certificates.
- *
- * I spun my wheels for a while on the problem; I thought about parsing the
- * ASN.1 sequence by hand (ugh) or constructing the encoded name based
- * on info returned by SecCertificateCopyValues (that doesn't preserve the
- * string information).  But then I realized that the Security framework
- * decoder routines could stash the DER encoded Name in a buffer, and
- * that seemed the more robust solution.  It was just a pain to figure out
- * how the DER routines work.
+ * We need raw DER bytes for a few fields (issuer/subject/serial and key
+ * parameters), so we use a minimal DER reader instead of SecAsn1.
  */
 
-/*
- * Our ASN.1 template array; each entry in the template corresponds to
- * another field in the ASN.1 structure.
- *
- * Since all we care about is the issuer and subject, we skip the actual
- * decoding of most fields with SEC_ASN1_SKIP.  The version is a bit weird,
- * so we have to specify the explict tag and use kSecAsn1SkipTemplate.
- *
- * Using SEC_ASN1_SAVE saves the raw DER bytes into a SecAsn1Item structure.
- * But because of the way the ASN.1 decoder works, you need to still run it
- * through the parser, so you need the SEC_ASN1_SKIP after SEC_ASN1_SAVE.
- * SEC_ASN1_SKIP_REST terminates the decoding immediately.
- *
- * The fields of SecAsn1Template are, in order:
- *
- * kind		- The tag of this field.  We use SEQUENCE to indicate the start
- *		  of a new sequence, SKIP to skip over this field (this will
- *		  prevent any data from being decoded/saved) and SAVE (which
- *		  saves the raw DER bytes without decoding).
- * offset	- Offset into the passed-in structure to store this data.
- * sub		- A sub-template for nested structures; we don't use this
- *		  (except for the version, because it was the easiest way
- *		  to make it work).
- * size		- For some cases (SEC_ASN1_GROUP, SEC_ASN1_INLINE, and a few
- *		  others) the ASN.1 decoder can allocate a sub-structure for
- *		  you; this is how big it would be.
- *
- * We don't do much verification of the fields of the certificate, but I
- * figure that the Security framework probably wouldn't have it available
- * if it was unparseable.
- */
-
-struct certinfo {
-	SecAsn1Item	serialnumber;	/* Certificate serial number */
-	SecAsn1Item	issuer;		/* Certificate issuer */
-	SecAsn1Item	subject;	/* Certificate subject */
+struct der_reader {
+	const unsigned char *p;
+	const unsigned char *end;
 };
 
-/*
- * This is where the magic happens!  Basically a description of an X.509
- * certificate, with most of the fields skipped
- */
+static bool
+der_read_length(struct der_reader *r, size_t *len)
+{
+	unsigned char b;
+	size_t n = 0;
+	size_t out = 0;
+	size_t i;
 
-static const SecAsn1Template cert_template[] = {
-	{ SEC_ASN1_SEQUENCE, 0, NULL, 0 },	/* Certificate sequence */
-	{ SEC_ASN1_SEQUENCE, 0, NULL, 0 },	/* TBCertificate sequence */
-	{ SEC_ASN1_EXPLICIT | SEC_ASN1_OPTIONAL | SEC_ASN1_CONSTRUCTED |
-		SEC_ASN1_CONTEXT_SPECIFIC | 0, 0, kSecAsn1SkipTemplate, 0 },
-					/* Version (explicit tag 0) */
-	{ SEC_ASN1_SAVE, offsetof(struct certinfo, serialnumber), NULL, 0 },
-	{ SEC_ASN1_SKIP, 0, NULL, 0 },		/* CertificateSerialNumber */
-	{ SEC_ASN1_SKIP, 0, NULL, 0 },		/* AlgorithmIdentifier */
-	{ SEC_ASN1_SAVE, offsetof(struct certinfo, issuer), NULL, 0 },
-	{ SEC_ASN1_SKIP, 0, NULL, 0 },		/* Issuer */
-	{ SEC_ASN1_SKIP, 0, NULL, 0 },		/* Validity */
-	{ SEC_ASN1_SAVE, offsetof(struct certinfo, subject), NULL, 0 },
-	{ SEC_ASN1_SKIP, 0, NULL, 0 },		/* Subject */
-	{ SEC_ASN1_SKIP_REST, 0, NULL, 0 },	/* Stop decoding here */
-	{ 0, 0, NULL, 0 }		/* Dunno if needed, but just in case */
-};
+	if (! r || ! len || r->p >= r->end)
+		return false;
 
-/*
- * More code to extract out the common name from an DER-encoded Name
- * field; we need this for dumping out things like a CKA_ISSUER when it
- * is passed down in FindObject search parameters
- *
- * A Name is a (ignoring first CHOICE, which is invisible to us):
- *
- * SEQUENCE OF RelativeDistinguisedNames
- *
- * RelativeDistinguishedNames are a SET OF ATVs (Attribute Type and Values)
- *
- * ATVs are a SEQUENCE { OID, VALUE } where VALUE is a CHOICE of String types.
- */
+	b = *r->p++;
 
-struct atv {
-	SecAsn1Oid	oid;	/* AttributeType */
-	SecAsn1Item	value;	/* AttributeValue */
-};
+	if (b < 0x80) {
+		*len = b;
+		return true;
+	}
 
-struct rdn {
-	struct atv	**atvs;	/* AttributeTypeAndValue */
-};
+	if (b == 0x80)
+		return false;
 
-struct name {
-	struct rdn	**rdns;	/* RelativeDistinguishedName */
-};
+	n = (size_t) (b & 0x7f);
 
-static const SecAsn1Template atv_template[] = {
-	{ SEC_ASN1_SEQUENCE, 0, NULL, sizeof(struct atv) },
-	{ SEC_ASN1_OBJECT_ID, offsetof(struct atv, oid), NULL, 0 },
-	{ SEC_ASN1_ANY_CONTENTS, offsetof(struct atv, value), NULL, 0 },
-	{ 0, 0, NULL, 0 },
-};
+	if (n == 0 || n > sizeof(size_t))
+		return false;
 
-static const SecAsn1Template rdn_template[] = {
-	{ SEC_ASN1_SET_OF, offsetof(struct rdn, atvs), atv_template,
-							sizeof(struct rdn) },
-};
+	if (r->p + n > r->end)
+		return false;
 
-/*
- * We probably don't need the sizeof(struct name) at the end of this one,
- * but we included it in case we ever nest it in something else
- */
+	for (i = 0; i < n; i++) {
+		out = (out << 8) | r->p[i];
+	}
 
-static const SecAsn1Template name_template[] = {
-	{ SEC_ASN1_SEQUENCE_OF, offsetof(struct name, rdns), rdn_template,
-						sizeof(struct name) },
-};
+	r->p += n;
+	*len = out;
+
+	return true;
+}
+
+static bool
+der_read_tlv(struct der_reader *r, unsigned char *tag,
+	     const unsigned char **value, size_t *len,
+	     const unsigned char **tlv, size_t *tlv_len)
+{
+	const unsigned char *start;
+	size_t length;
+
+	if (! r || ! tag || r->p >= r->end)
+		return false;
+
+	start = r->p;
+	*tag = *r->p++;
+
+	if (! der_read_length(r, &length))
+		return false;
+
+	if (r->p + length > r->end)
+		return false;
+
+	if (value)
+		*value = r->p;
+	if (len)
+		*len = length;
+
+	r->p += length;
+
+	if (tlv)
+		*tlv = start;
+	if (tlv_len)
+		*tlv_len = (size_t) (r->p - start);
+
+	return true;
+}
+
+static bool
+der_peek_tag(const struct der_reader *r, unsigned char *tag)
+{
+	if (! r || ! tag || r->p >= r->end)
+		return false;
+
+	*tag = *r->p;
+	return true;
+}
+
+static bool
+der_oid_matches(const unsigned char *oid, size_t oid_len,
+		const unsigned char *expected, size_t expected_len)
+{
+	if (! oid || ! expected)
+		return false;
+
+	if (oid_len != expected_len)
+		return false;
+
+	return memcmp(oid, expected, expected_len) == 0;
+}
+
 
 /*
  * The encoded OID for a commonName
@@ -155,29 +131,90 @@ static const SecAsn1Template name_template[] = {
 static const unsigned char cn_oid[] = { 0x55, 0x04, 0x03 };	/* 2.5.4.3 */
 
 /*
- * A decoding template to extract the modulus and public exponent from
- * RSAPublicKey encoded data.  Again, we don't need the size in the first
- * template marking the sequence, but we include it just in case we embed
- * that in something else later.
- *
- * A RSAPublicKey is a SEQUENCE of
- *
- * INTEGER (modulus)
- * INTEGER (publicExponent)
+ * Common EC OIDs (DER-encoded OID values below).
  */
 
-struct rsa_pubkey {
-	SecAsn1Item	modulus;
-	SecAsn1Item	public_exponent;
-};
+static const unsigned char oid_ecPublicKey[] =
+	{ 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01 };	/* 1.2.840.10045.2.1 */
 
-static const SecAsn1Template rsapubkey_template[] = {
-	{ SEC_ASN1_SEQUENCE, 0, NULL, sizeof(struct rsa_pubkey) },
-	{ SEC_ASN1_INTEGER, offsetof(struct rsa_pubkey, modulus), NULL, 0 },
-	{ SEC_ASN1_INTEGER, offsetof(struct rsa_pubkey, public_exponent),
-								NULL, 0 },
-	{ 0, 0, NULL, 0 },
-};
+static const unsigned char oid_secp256r1[] =
+	{ 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07 }; /* 1.2.840.10045.3.1.7 */
+
+static const unsigned char oid_secp384r1[] =
+	{ 0x2B, 0x81, 0x04, 0x00, 0x22 };		/* 1.3.132.0.34 */
+
+static const unsigned char oid_secp521r1[] =
+	{ 0x2B, 0x81, 0x04, 0x00, 0x23 };		/* 1.3.132.0.35 */
+
+static const unsigned char oid_rsaEncryption[] =
+	{ 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01 };
+	/* 1.2.840.113549.1.1.1 */
+
+static size_t
+write_der_length(unsigned char *out, size_t len)
+{
+	size_t n = 0;
+	size_t tmp = len;
+	size_t i;
+
+	if (! out)
+		return 0;
+
+	if (len < 128) {
+		out[0] = (unsigned char) len;
+		return 1;
+	}
+
+	while (tmp > 0) {
+		tmp >>= 8;
+		n++;
+	}
+
+	if (n > 4)
+		return 0;
+
+	out[0] = 0x80 | n;
+
+	for (i = 0; i < n; i++) {
+		out[n - i] = (unsigned char) (len & 0xff);
+		len >>= 8;
+	}
+
+	return 1 + n;
+}
+
+static CFDataRef
+create_der_blob(unsigned char tag, const unsigned char *data, size_t len)
+{
+	unsigned char lenbuf[5];
+	size_t lenlen;
+	size_t total;
+	unsigned char *buf;
+	CFDataRef result;
+
+	lenlen = write_der_length(lenbuf, len);
+	if (lenlen == 0)
+		return NULL;
+
+	if (len > SIZE_MAX - (1 + lenlen))
+		return NULL;
+
+	total = 1 + lenlen + len;
+
+	buf = malloc(total);
+
+	if (! buf)
+		return NULL;
+
+	buf[0] = tag;
+	memcpy(buf + 1, lenbuf, lenlen);
+	memcpy(buf + 1 + lenlen, data, len);
+
+	result = CFDataCreate(kCFAllocatorDefault, buf, total);
+	free(buf);
+
+	return result;
+}
 
 /*
  * Extract out the DER-encoded certificate subject
@@ -187,52 +224,107 @@ bool
 get_certificate_info(CFDataRef certdata, CFDataRef *serialnumber,
 		     CFDataRef *issuer, CFDataRef *subject)
 {
-	SecAsn1CoderRef coder;
-	struct certinfo cinfo;
-	OSStatus ret;
+	struct der_reader r;
+	struct der_reader cert_seq;
+	struct der_reader tbs;
+	unsigned char tag;
+	const unsigned char *val;
+	size_t vlen;
+	const unsigned char *tlv;
+	size_t tlv_len;
+	const unsigned char *serial_tlv = NULL;
+	size_t serial_len = 0;
+	const unsigned char *issuer_tlv = NULL;
+	size_t issuer_len = 0;
+	const unsigned char *subject_tlv = NULL;
+	size_t subject_len = 0;
 
-	/*
-	 * We have to allocate a SecAsn1CoderRef before we call the decoder
-	 * function; when we free it, it will release all of the allocated
-	 * memory from the ASN.1 decoder, so make sure we copied everything.
-	 */
+	if (! certdata || ! serialnumber || ! issuer || ! subject)
+		return false;
 
-	ret = SecAsn1CoderCreate(&coder);
+	r.p = CFDataGetBytePtr(certdata);
+	r.end = r.p + CFDataGetLength(certdata);
 
-	if (ret) {
-		LOG_SEC_ERR("SecAsn1CreateCoder failed: %{public}@", ret);
+	if (! der_read_tlv(&r, &tag, &val, &vlen, NULL, NULL) ||
+	    tag != 0x30) {
+		os_log_debug(logsys, "Certificate is not a SEQUENCE");
 		return false;
 	}
 
-	memset(&cinfo, 0, sizeof(cinfo));
+	cert_seq.p = val;
+	cert_seq.end = val + vlen;
 
-	/*
-	 * Perform the actual decoding, based on our template.  The
-	 * DER bytes should end up in our cinfo structure.
-	 */
-
-	ret = SecAsn1Decode(coder, CFDataGetBytePtr(certdata),
-			    CFDataGetLength(certdata), cert_template, &cinfo);
-
-	if (ret) {
-		SecAsn1CoderRelease(coder);
-		LOG_SEC_ERR("SecAsn1Decode failed: %{public}@", ret);
+	if (! der_read_tlv(&cert_seq, &tag, &val, &vlen, NULL, NULL) ||
+	    tag != 0x30) {
+		os_log_debug(logsys, "TBS is not a SEQUENCE");
 		return false;
 	}
 
-	/*
-	 * Looks like it all worked!  Return those in CFData structures
-	 */
+	tbs.p = val;
+	tbs.end = val + vlen;
 
-	*serialnumber = CFDataCreate(kCFAllocatorDefault,
-				     cinfo.serialnumber.Data,
-				     cinfo.serialnumber.Length);
-	*issuer = CFDataCreate(kCFAllocatorDefault, cinfo.issuer.Data,
-			       cinfo.issuer.Length);
-	*subject = CFDataCreate(kCFAllocatorDefault, cinfo.subject.Data,
-				cinfo.subject.Length);
+	if (der_peek_tag(&tbs, &tag) && tag == 0xa0) {
+		if (! der_read_tlv(&tbs, &tag, &val, &vlen, NULL, NULL)) {
+			os_log_debug(logsys, "Unable to skip version");
+			return false;
+		}
+	}
 
-	SecAsn1CoderRelease(coder);
+	if (! der_read_tlv(&tbs, &tag, &val, &vlen, &tlv, &tlv_len) ||
+	    tag != 0x02) {
+		os_log_debug(logsys, "Unable to read serial number");
+		return false;
+	}
+
+	serial_tlv = tlv;
+	serial_len = tlv_len;
+
+	if (! der_read_tlv(&tbs, &tag, &val, &vlen, NULL, NULL) ||
+	    tag != 0x30) {
+		os_log_debug(logsys, "Unable to skip signature");
+		return false;
+	}
+
+	if (! der_read_tlv(&tbs, &tag, &val, &vlen, &tlv, &tlv_len) ||
+	    tag != 0x30) {
+		os_log_debug(logsys, "Unable to read issuer");
+		return false;
+	}
+
+	issuer_tlv = tlv;
+	issuer_len = tlv_len;
+
+	if (! der_read_tlv(&tbs, &tag, &val, &vlen, NULL, NULL) ||
+	    tag != 0x30) {
+		os_log_debug(logsys, "Unable to skip validity");
+		return false;
+	}
+
+	if (! der_read_tlv(&tbs, &tag, &val, &vlen, &tlv, &tlv_len) ||
+	    tag != 0x30) {
+		os_log_debug(logsys, "Unable to read subject");
+		return false;
+	}
+
+	subject_tlv = tlv;
+	subject_len = tlv_len;
+
+	*serialnumber = CFDataCreate(kCFAllocatorDefault, serial_tlv, serial_len);
+	*issuer = CFDataCreate(kCFAllocatorDefault, issuer_tlv, issuer_len);
+	*subject = CFDataCreate(kCFAllocatorDefault, subject_tlv, subject_len);
+
+	if (! *serialnumber || ! *issuer || ! *subject) {
+		if (*serialnumber)
+			CFRelease(*serialnumber);
+		if (*issuer)
+			CFRelease(*issuer);
+		if (*subject)
+			CFRelease(*subject);
+		*serialnumber = NULL;
+		*issuer = NULL;
+		*subject = NULL;
+		return false;
+	}
 
 	return true;
 }
@@ -244,65 +336,162 @@ get_certificate_info(CFDataRef certdata, CFDataRef *serialnumber,
 char *
 get_common_name(unsigned char *name, unsigned int namelen)
 {
-	SecAsn1CoderRef coder = NULL;
-	struct name cname;
-	OSStatus ret;
-	int i, j;
-	char *str;
+	struct der_reader r;
+	struct der_reader seq;
+	unsigned char tag;
+	const unsigned char *val;
+	size_t vlen;
 
-	ret = SecAsn1CoderCreate(&coder);
+	if (! name || namelen == 0)
+		return strdup("Unknown Name");
 
-	if (ret) {
-		LOG_SEC_ERR("SecAsn1CreateCoder failed: %{public}@", ret);
-		str = strdup("Unknown Name");
-		goto out;
+	r.p = name;
+	r.end = name + namelen;
+
+	if (! der_read_tlv(&r, &tag, &val, &vlen, NULL, NULL) ||
+	    tag != 0x30) {
+		return strdup("Unparsable Name");
 	}
 
-	memset(&cname, 0, sizeof(cname));
+	seq.p = val;
+	seq.end = val + vlen;
 
-	ret = SecAsn1Decode(coder, name, namelen, name_template, &cname);
+	while (seq.p < seq.end) {
+		struct der_reader rdn_set;
+		struct der_reader atv_seq;
+		const unsigned char *oid;
+		size_t oid_len;
+		const unsigned char *value;
+		size_t value_len;
 
-	if (ret) {
-		LOG_SEC_ERR("SecAsn1Decode failed: %{public}@", ret);
-		str = strdup("Unparsable Name");
-		goto out;
-	}
+		if (! der_read_tlv(&seq, &tag, &val, &vlen, NULL, NULL))
+			break;
 
-	/*
-	 * Look through each rdns/atv for the first common name we find
-	 */
+		if (tag != 0x31)
+			continue;
 
-	for (i = 0; cname.rdns[i] != NULL; i++) {
-		struct rdn *rdn = cname.rdns[i];
+		rdn_set.p = val;
+		rdn_set.end = val + vlen;
 
-		for (j = 0; rdn->atvs[j] != NULL; j++) {
-			struct atv *atv = rdn->atvs[j];
+		while (rdn_set.p < rdn_set.end) {
+			if (! der_read_tlv(&rdn_set, &tag, &val, &vlen, NULL, NULL))
+				break;
 
-			if (atv->oid.Length == sizeof(cn_oid) &&
-			    memcmp(atv->oid.Data, cn_oid,
-				   sizeof(cn_oid)) == 0) {
-				/*
-				 * A match!
-				 */
+			if (tag != 0x30)
+				continue;
 
-				size_t len = atv->value.Length;
+			atv_seq.p = val;
+			atv_seq.end = val + vlen;
 
-				str = malloc(len + 1);
+			if (! der_read_tlv(&atv_seq, &tag, &oid, &oid_len, NULL, NULL) ||
+			    tag != 0x06)
+				continue;
 
-				strncpy(str, (char *) atv->value.Data, len);
-				str[len] = '\0';
-				goto out;
+			if (! der_read_tlv(&atv_seq, &tag, &value, &value_len, NULL, NULL))
+				continue;
+
+			if (der_oid_matches(oid, oid_len, cn_oid, sizeof(cn_oid))) {
+				char *str = malloc(value_len + 1);
+
+				if (! str)
+					return strdup("Unknown Name");
+
+				memcpy(str, value, value_len);
+				str[value_len] = '\0';
+				return str;
 			}
 		}
 	}
 
-	str = strdup("No Common Name Found");
+	return strdup("No Common Name Found");
+}
 
-out:
-	if (coder)
-		SecAsn1CoderRelease(coder);
+static bool
+parse_rsa_public_key(const unsigned char *data, size_t len,
+		     const unsigned char **modulus, size_t *modulus_len,
+		     const unsigned char **exponent, size_t *exponent_len)
+{
+	struct der_reader r;
+	struct der_reader seq;
+	unsigned char tag;
+	const unsigned char *val;
+	size_t vlen;
 
-	return str;
+	r.p = data;
+	r.end = data + len;
+
+	if (! der_read_tlv(&r, &tag, &val, &vlen, NULL, NULL) ||
+	    tag != 0x30)
+		return false;
+
+	seq.p = val;
+	seq.end = val + vlen;
+
+	if (! der_read_tlv(&seq, &tag, modulus, modulus_len, NULL, NULL) ||
+	    tag != 0x02)
+		return false;
+
+	if (! der_read_tlv(&seq, &tag, exponent, exponent_len, NULL, NULL) ||
+	    tag != 0x02)
+		return false;
+
+	return true;
+}
+
+static bool
+parse_rsa_spki(const unsigned char *data, size_t len,
+	       const unsigned char **modulus, size_t *modulus_len,
+	       const unsigned char **exponent, size_t *exponent_len)
+{
+	struct der_reader r;
+	struct der_reader seq;
+	struct der_reader algid;
+	unsigned char tag;
+	const unsigned char *val;
+	size_t vlen;
+	const unsigned char *alg_oid;
+	size_t alg_oid_len;
+
+	r.p = data;
+	r.end = data + len;
+
+	if (! der_read_tlv(&r, &tag, &val, &vlen, NULL, NULL) ||
+	    tag != 0x30)
+		return false;
+
+	seq.p = val;
+	seq.end = val + vlen;
+
+	if (! der_read_tlv(&seq, &tag, &val, &vlen, NULL, NULL) ||
+	    tag != 0x30)
+		return false;
+
+	algid.p = val;
+	algid.end = val + vlen;
+
+	if (! der_read_tlv(&algid, &tag, &alg_oid, &alg_oid_len, NULL, NULL) ||
+	    tag != 0x06)
+		return false;
+
+	if (! der_oid_matches(alg_oid, alg_oid_len,
+			      oid_rsaEncryption, sizeof(oid_rsaEncryption)))
+		return false;
+
+	/*
+	 * Optional NULL parameters may appear in AlgorithmIdentifier; ignore.
+	 */
+	if (algid.p < algid.end) {
+		if (! der_read_tlv(&algid, &tag, &val, &vlen, NULL, NULL))
+			return false;
+	}
+
+	if (! der_read_tlv(&seq, &tag, &val, &vlen, NULL, NULL) ||
+	    tag != 0x03 || vlen < 1)
+		return false;
+
+	return parse_rsa_public_key(val + 1, vlen - 1,
+				    modulus, modulus_len,
+				    exponent, exponent_len);
 }
 
 /*
@@ -310,43 +499,206 @@ out:
  */
 
 bool
-get_pubkey_info(CFDataRef pubkeydata, CFDataRef *modulus, CFDataRef *exponent)
+get_rsakey_info(CFDataRef pubkeydata, CFDataRef *modulus, CFDataRef *exponent)
 {
-	SecAsn1CoderRef coder = NULL;
-	struct rsa_pubkey pubkey;
-	OSStatus ret;
+	const unsigned char *modulus_val = NULL;
+	size_t modulus_len = 0;
+	const unsigned char *exponent_val = NULL;
+	size_t exponent_len = 0;
 
-	ret = SecAsn1CoderCreate(&coder);
+	if (! pubkeydata || ! modulus || ! exponent)
+		return false;
 
-	if (ret) {
-		LOG_SEC_ERR("SecAsn1CreateCoder failed: %{public}@", ret);
+	if (! parse_rsa_public_key(CFDataGetBytePtr(pubkeydata),
+				   (size_t) CFDataGetLength(pubkeydata),
+				   &modulus_val, &modulus_len,
+				   &exponent_val, &exponent_len)) {
+		if (! parse_rsa_spki(CFDataGetBytePtr(pubkeydata),
+				     (size_t) CFDataGetLength(pubkeydata),
+				     &modulus_val, &modulus_len,
+				     &exponent_val, &exponent_len)) {
+			os_log_debug(logsys, "Unable to parse RSA public key");
+			return false;
+		}
+	}
+
+	*modulus = CFDataCreate(kCFAllocatorDefault, modulus_val, modulus_len);
+	*exponent = CFDataCreate(kCFAllocatorDefault, exponent_val, exponent_len);
+
+	if (! *modulus || ! *exponent) {
+		if (*modulus)
+			CFRelease(*modulus);
+		if (*exponent)
+			CFRelease(*exponent);
+		*modulus = NULL;
+		*exponent = NULL;
 		return false;
 	}
 
-	memset(&pubkey, 0, sizeof(pubkey));
+	return true;
+}
 
-	ret = SecAsn1Decode(coder, CFDataGetBytePtr(pubkeydata),
-			    CFDataGetLength(pubkeydata),
-			    rsapubkey_template, &pubkey);
+static bool
+parse_ec_spki(const unsigned char *data, size_t len,
+	      const unsigned char **point, size_t *point_len,
+	      const unsigned char **curve_oid_tlv, size_t *curve_oid_tlv_len)
+{
+	struct der_reader r;
+	struct der_reader seq;
+	struct der_reader algid;
+	unsigned char tag;
+	const unsigned char *val;
+	size_t vlen;
+	const unsigned char *alg_oid;
+	size_t alg_oid_len;
+	const unsigned char *param_oid;
+	size_t param_oid_len;
+	const unsigned char *param_oid_tlv;
+	size_t param_oid_tlv_len;
 
-	if (ret) {
-		SecAsn1CoderRelease(coder);
-		LOG_SEC_ERR("SecAsn1Decode failed: %{public}@", ret);
+	r.p = data;
+	r.end = data + len;
+
+	if (! der_read_tlv(&r, &tag, &val, &vlen, NULL, NULL) ||
+	    tag != 0x30)
+		return false;
+
+	seq.p = val;
+	seq.end = val + vlen;
+
+	if (! der_read_tlv(&seq, &tag, &val, &vlen, NULL, NULL) ||
+	    tag != 0x30)
+		return false;
+
+	algid.p = val;
+	algid.end = val + vlen;
+
+	if (! der_read_tlv(&algid, &tag, &alg_oid, &alg_oid_len, NULL, NULL) ||
+	    tag != 0x06)
+		return false;
+
+	if (! der_read_tlv(&algid, &tag, &param_oid, &param_oid_len,
+			   &param_oid_tlv, &param_oid_tlv_len) ||
+	    tag != 0x06)
+		return false;
+
+	if (! der_oid_matches(alg_oid, alg_oid_len,
+			      oid_ecPublicKey, sizeof(oid_ecPublicKey)))
+		return false;
+
+	if (! der_read_tlv(&seq, &tag, &val, &vlen, NULL, NULL) ||
+	    tag != 0x03)
+		return false;
+
+	if (vlen < 1)
+		return false;
+
+	*point = val + 1;
+	*point_len = vlen - 1;
+	*curve_oid_tlv = param_oid_tlv;
+	*curve_oid_tlv_len = param_oid_tlv_len;
+
+	return true;
+}
+
+/*
+ * Extract EC point and EC params from an encoded ECPublicKey.
+ *
+ * If the key data is in SPKI format, pull both values directly from the
+ * ASN.1 structure.  Otherwise, treat the data as a raw ANSI X9.63 point
+ * and infer the curve from the point length.
+ */
+
+bool
+get_eckey_info(CFDataRef pubkeydata, CFDataRef *ecPoint, CFDataRef *ecParams)
+{
+	const size_t max_point_len = 200;
+	const size_t max_oid_len = 32;
+	const unsigned char *point_data;
+	size_t point_len;
+	const unsigned char *curve_oid_tlv = NULL;
+	size_t curve_oid_tlv_len = 0;
+	const unsigned char *curve_oid = NULL;
+	size_t curve_oid_len = 0;
+	bool spki_ok = false;
+
+	if (! pubkeydata || ! ecPoint || ! ecParams)
+		return false;
+
+	point_data = CFDataGetBytePtr(pubkeydata);
+	point_len = (size_t) CFDataGetLength(pubkeydata);
+
+	spki_ok = parse_ec_spki(point_data, point_len,
+				&point_data, &point_len,
+				&curve_oid_tlv, &curve_oid_tlv_len);
+
+	if (spki_ok) {
+		if (point_len > 0 && point_data[0] == 0x00) {
+			point_data++;
+			point_len--;
+		}
+	}
+
+	if (! point_data || point_len == 0) {
+		os_log_debug(logsys, "Unable to determine EC point data");
 		return false;
 	}
 
-	/*
-	 * Looks like it all worked!  Return those in CFData structures
-	 */
+	if (point_len > max_point_len) {
+		os_log_debug(logsys, "EC point length too large: %lu",
+			     (unsigned long) point_len);
+		return false;
+	}
 
-	*modulus = CFDataCreate(kCFAllocatorDefault, pubkey.modulus.Data,
-				pubkey.modulus.Length);
+	if (! spki_ok) {
+		if (point_len == 65) {
+			curve_oid = oid_secp256r1;
+			curve_oid_len = sizeof(oid_secp256r1);
+		} else if (point_len == 97) {
+			curve_oid = oid_secp384r1;
+			curve_oid_len = sizeof(oid_secp384r1);
+		} else if (point_len == 133) {
+			curve_oid = oid_secp521r1;
+			curve_oid_len = sizeof(oid_secp521r1);
+		} else {
+			os_log_debug(logsys,
+				     "Unknown EC point length: %lu",
+				     (unsigned long) point_len);
+			return false;
+		}
+	}
 
-	*exponent = CFDataCreate(kCFAllocatorDefault,
-				 pubkey.public_exponent.Data,
-				 pubkey.public_exponent.Length);
+	if (spki_ok && curve_oid_tlv_len > max_oid_len) {
+		os_log_debug(logsys, "EC params OID too large: %lu",
+			     (unsigned long) curve_oid_tlv_len);
+		return false;
+	}
+	if (! spki_ok && curve_oid_len > max_oid_len) {
+		os_log_debug(logsys, "EC params OID too large: %lu",
+			     (unsigned long) curve_oid_len);
+		return false;
+	}
 
-	SecAsn1CoderRelease(coder);
+	*ecPoint = create_der_blob(0x04, point_data, point_len);
+
+	if (! *ecPoint) {
+		os_log_debug(logsys, "Unable to allocate EC point data");
+		return false;
+	}
+
+	if (spki_ok) {
+		*ecParams = CFDataCreate(kCFAllocatorDefault, curve_oid_tlv,
+					 curve_oid_tlv_len);
+	} else {
+		*ecParams = create_der_blob(0x06, curve_oid, curve_oid_len);
+	}
+
+	if (! *ecParams) {
+		os_log_debug(logsys, "Unable to allocate EC params data");
+		CFRelease(*ecPoint);
+		*ecPoint = NULL;
+		return false;
+	}
 
 	return true;
 }

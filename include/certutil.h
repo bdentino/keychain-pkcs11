@@ -18,10 +18,16 @@ extern bool get_certificate_info(CFDataRef, CFDataRef *, CFDataRef *,
 extern char *get_common_name(unsigned char *, unsigned int);
 
 /*
- * Decode modulus and public exponent from an encoded RSAPublicKey 
+ * Decode modulus and public exponent from an encoded RSAPublicKey
  */
 
-extern bool get_pubkey_info(CFDataRef, CFDataRef *, CFDataRef *);
+extern bool get_rsakey_info(CFDataRef, CFDataRef *, CFDataRef *);
+
+/*
+ * Decode EC point and EC parameters from an encoded ECPublicKey
+ */
+
+ extern bool get_eckey_info(CFDataRef, CFDataRef *, CFDataRef *);
 
 /*
  * Return 'true' if the given certificate is a CA
