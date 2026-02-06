@@ -4,12 +4,12 @@
 /* License to copy and use this software is granted provided that it is
  * identified as "RSA Security Inc. PKCS #11 Cryptographic Token Interface
  * (Cryptoki)" in all material mentioning or referencing this software.
- 
+
  * License is also granted to make and use derivative works provided that
  * such works are identified as "derived from the RSA Security Inc. PKCS #11
  * Cryptographic Token Interface (Cryptoki)" in all material mentioning or
  * referencing the derived work.
- 
+
  * RSA Security Inc. makes no representations concerning either the
  * merchantability of this software or the suitability of this software for
  * any particular purpose. It is provided "as is" without express or implied
@@ -97,7 +97,7 @@ typedef struct CK_INFO {
     CK_VERSION    cryptokiVersion;     /* Cryptoki interface ver */
     CK_UTF8CHAR   manufacturerID[32];  /* blank padded */
     CK_FLAGS      flags;               /* must be zero */
-    
+
     /* libraryDescription and libraryVersion are new for v2.0 */
     CK_UTF8CHAR   libraryDescription[32];  /* blank padded */
     CK_VERSION    libraryVersion;          /* version of library */
@@ -129,7 +129,7 @@ typedef struct CK_SLOT_INFO {
     CK_UTF8CHAR   slotDescription[64];  /* blank padded */
     CK_UTF8CHAR   manufacturerID[32];   /* blank padded */
     CK_FLAGS      flags;
-    
+
     /* hardwareVersion and firmwareVersion are new for v2.0 */
     CK_VERSION    hardwareVersion;  /* version of hardware */
     CK_VERSION    firmwareVersion;  /* version of firmware */
@@ -154,7 +154,7 @@ typedef struct CK_TOKEN_INFO {
     CK_UTF8CHAR   model[16];           /* blank padded */
     CK_CHAR       serialNumber[16];    /* blank padded */
     CK_FLAGS      flags;               /* see below */
-    
+
     /* ulMaxSessionCount, ulSessionCount, ulMaxRwSessionCount,
      * ulRwSessionCount, ulMaxPinLen, and ulMinPinLen have all been
      * changed from CK_USHORT to CK_ULONG for v2.0 */
@@ -168,7 +168,7 @@ typedef struct CK_TOKEN_INFO {
     CK_ULONG      ulFreePublicMemory;    /* in bytes */
     CK_ULONG      ulTotalPrivateMemory;  /* in bytes */
     CK_ULONG      ulFreePrivateMemory;   /* in bytes */
-    
+
     /* hardwareVersion, firmwareVersion, and time are new for
      * v2.0 */
     CK_VERSION    hardwareVersion;       /* version of hardware */
@@ -302,7 +302,7 @@ typedef struct CK_SESSION_INFO {
     CK_SLOT_ID    slotID;
     CK_STATE      state;
     CK_FLAGS      flags;          /* see below */
-    
+
     /* ulDeviceError was changed from CK_USHORT to CK_ULONG for
      * v2.0 */
     CK_ULONG      ulDeviceError;  /* device-dependent error code */
@@ -606,7 +606,7 @@ typedef CK_ULONG          CK_ATTRIBUTE_TYPE;
 typedef struct CK_ATTRIBUTE {
     CK_ATTRIBUTE_TYPE type;
     CK_VOID_PTR       pValue;
-    
+
     /* ulValueLen went from CK_USHORT to CK_ULONG for v2.0 */
     CK_ULONG          ulValueLen;  /* in bytes */
 } CK_ATTRIBUTE;
@@ -945,6 +945,10 @@ typedef CK_ULONG          CK_MECHANISM_TYPE;
 
 #define CKM_ECDSA                      0x00001041
 #define CKM_ECDSA_SHA1                 0x00001042
+#define CKM_ECDSA_SHA224               0x00001043
+#define CKM_ECDSA_SHA256               0x00001044
+#define CKM_ECDSA_SHA384               0x00001045
+#define CKM_ECDSA_SHA512               0x00001046
 
 /* CKM_ECDH1_DERIVE, CKM_ECDH1_COFACTOR_DERIVE, and CKM_ECMQV_DERIVE
  * are new for v2.11 */
@@ -1003,7 +1007,7 @@ typedef CK_MECHANISM_TYPE CK_PTR CK_MECHANISM_TYPE_PTR;
 typedef struct CK_MECHANISM {
     CK_MECHANISM_TYPE mechanism;
     CK_VOID_PTR       pParameter;
-    
+
     /* ulParameterLen was changed from CK_USHORT to CK_ULONG for
      * v2.0 */
     CK_ULONG          ulParameterLen;  /* in bytes */
@@ -1466,7 +1470,7 @@ typedef struct CK_RC2_CBC_PARAMS {
     /* ulEffectiveBits was changed from CK_USHORT to CK_ULONG for
      * v2.0 */
     CK_ULONG      ulEffectiveBits;  /* effective bits (1-1024) */
-    
+
     CK_BYTE       iv[8];            /* IV for CBC mode */
 } CK_RC2_CBC_PARAMS;
 
